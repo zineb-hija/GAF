@@ -1,0 +1,262 @@
+// ...existing code...
+import { useIsFocused } from '@react-navigation/native';
+import PropTypes from 'prop-types';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { Query } from 'react-apollo';
+import { ActivityIndicator, StyleSheet, TouchableOpacity, View, Text } from 'react-native';
+import Carousel from 'react-native-snap-carousel';
+
+import { colors, Icon, normalize } from '../config';
+import { graphqlFetchPolicy, imageWidth, isActive, shareMessage } from '../helpers';
+import { useRefreshTime } from '../hooks';
+import { NetworkContext } from '../NetworkProvider';
+import { OrientationContext } from '../OrientationProvider';
+import { getQuery } from '../queries';
+import { SettingsContext } from '../SettingsProvider';
+import { mainImageOfMediaContents } from '../helpers/imageHelper';
+
+import { ImagesCarouselItem } from './ImagesCarouselItem';
+import { LoadingContainer } from './LoadingContainer';
+
+export const ImagesCarousel = ({
+  aspectRatio,
+  autoplayInterval,
+  data,
+  isDisturber,
+  navigation,
+  refreshTimeKey
+}) => {
+  const { dimensions } = useContext(OrientationContext);
+  const { isConnected, isMainserverUp } = useContext(NetworkContext);
+  const { globalSettings } = useContext(SettingsContext);
+  const { settings = {} } = globalSettings;
+  const { sliderPauseButton = {}, sliderSettings = {} } = settings;
+  const {
+    horizontalPosition = 'right',
+    show: showSliderPauseButton = false,
+    size: sizeSliderPauseButton = 25,
+    verticalPosition = 'bottom'
+  } = sliderPauseButton;
+  const refreshTime = useRefreshTime(refreshTimeKey);
+  const [isPaused, setIsPaused] = useState(false);
+  const [carouselImageIndex, setCarouselImageIndex] = useState(0);
+
+  const carouselRef = useRef();
+  const isFocused = useIsFocused();
+
+  // debug: see whether carousel receives items and network status
+  console.log('ImagesCarousel init', {
+    dataLength: Array.isArray(data) ? data.length : typeof data,
+    isConnected,
+    isMainserverUp,
+    refreshTimeKey
+  });
+
+  if (isFocused) {
+    carouselRef.current?.startAutoplay();
+  } else {
+    carouselRef.current?.stopAutoplay();
+  }
+
+  useEffect(() => {
+    isPaused ? carouselRef.current?.stopAutoplay() : carouselRef.current?.startAutoplay();
+  }, [isPaused]);
+
+  const shouldShowPauseButton = showSliderPauseButton && !isDisturber;
+
+  const fetchPolicy = graphqlFetchPolicy({
+    isConnected,
+    isMainserverUp,
+    refreshTime
+  });
+  const itemWidth = imageWidth();
+
+  const renderItem = useCallback(
+    ({ item, refreshInterval }) => {
+      // prefer explicit picture object; if missing, try to read it from mediaContents
+      let picture = item.picture;
+      if (!picture && item.mediaContents) {
+        const uri = mainImageOfMediaContents(item.mediaContents);
+        if (uri) {
+          picture = { uri, captionText: item.captionText, copyright: item.copyright };
+        }
+      }
+
+      const { routeName: name, params } = picture || {};
+
+      // params are available, but missing `shareContent` and `details`
+      // -> we want to add `shareContent` and `details` to the `params`,
+      // if we have `queryVariables` with an `id`
+      if (name && params?.query && params?.queryVariables?.id) {
+        const id = params.queryVariables.id;
+        const query = params.query;
+
+        return (
+          <Query query={getQuery(query)} variables={{ id }} fetchPolicy={fetchPolicy}>
+            {({ data, loading, error }) => {
+              if (error) {
+                console.warn('ImagesCarousel GraphQL error', { error, query, id, fetchPolicy });
+                return (
+                  <LoadingContainer>
+                    <Text style={{ color: 'red' }}>Erreur réseau: impossible de charger les images</Text>
+                  </LoadingContainer>
+                );
+              }
+
+              if (loading) {
+                return (
+                  <LoadingContainer>
+                    <ActivityIndicator color={colors.refreshControl} />
+                  </LoadingContainer>
+                );
+              }
+
+              const details = data && data[query];
+
+              if (!details) return null;
+
+              // extend the picture with new params data containing shareContent and details
+              picture = {
+                ...picture,
+                params: {
+                  ...params,
+                  shareContent: { message: shareMessage(details, query) },
+                  details
+                }
+              };
+
+              return (
+                <ImagesCarouselItem
+                  aspectRatio={aspectRatio}
+                  button={item.button}
+                  containerStyle={styles.imageContainer}
+                  message={item.message}
+                  navigation={navigation}
+                  refreshInterval={item.refreshInterval || refreshInterval}
+                  source={picture}
+                />
+              );
+            }}
+          </Query>
+        );
+      }
+
+      return (
+        <ImagesCarouselItem
+          aspectRatio={aspectRatio}
+          button={item.button}
+          containerStyle={styles.imageContainer}
+          message={item.message}
+          navigation={navigation}
+          refreshInterval={item.refreshInterval || refreshInterval}
+          source={picture}
+        />
+      );
+    },
+    [navigation, fetchPolicy, aspectRatio]
+  );
+
+  if (!data || data.length === 0) return null;
+
+  // filter data for present items and items with active date/time periods
+  const carouselData = data.filter((item) => item && isActive(item));
+
+  // if there is one entry in the data, we do not want to render a whole carousel, we than just
+  // need the one item to render
+  if (carouselData.length === 1) {
+    return renderItem({ item: carouselData[0] });
+  }
+
+  // to change the style of the pause button, the images in the slider are checked for copyright
+  const isCopyrighted = data.some((item) => item.picture?.copyright);
+
+  return (
+    <View>
+      <Carousel
+        autoplay
+        autoplayDelay={0}
+        autoplayInterval={autoplayInterval || sliderSettings.autoplayInterval || 4000}
+        containerCustomStyle={styles.center}
+        data={carouselData}
+        enableMomentum
+        firstItem={-carouselData.length}
+        inactiveSlideOpacity={1}
+        inactiveSlideScale={1}
+        itemWidth={itemWidth}
+        loop
+        loopClonesPerSide={carouselData.length}
+        onScrollIndexChanged={setCarouselImageIndex}
+        ref={carouselRef}
+        removeClippedSubviews={false}
+        renderItem={({ item }) =>
+          renderItem({ item, refreshInterval: sliderSettings.refreshInterval })
+        }
+        sliderWidth={dimensions.width}
+      />
+
+      {shouldShowPauseButton &&
+        pauseButton(
+          horizontalPosition,
+          isCopyrighted,
+          isPaused,
+          setIsPaused,
+          sizeSliderPauseButton,
+          verticalPosition
+        )}
+    </View>
+  );
+};
+
+const pauseButton = (
+  horizontalPosition,
+  isCopyrighted,
+  isPaused,
+  setIsPaused,
+  size,
+  verticalPosition
+) => (
+  <TouchableOpacity
+    activeOpacity={0.8}
+    style={[
+      styles.pauseButton,
+      {
+        [horizontalPosition]: normalize(12),
+        [verticalPosition]: isCopyrighted ? normalize(36) : normalize(12),
+        borderRadius: normalize(size * 2),
+        padding: normalize(size / 2)
+      }
+    ]}
+    onPress={() => setIsPaused(!isPaused)}
+  >
+    {isPaused ? <Icon.Play size={normalize(size)} /> : <Icon.Pause size={normalize(size)} />}
+  </TouchableOpacity>
+);
+
+const styles = StyleSheet.create({
+  center: {
+    alignSelf: 'center'
+  },
+  imageContainer: {
+    alignItems: 'center',
+    alignSelf: 'center',
+    width: '100%'
+  },
+  pauseButton: {
+    alignItems: 'center',
+    alignSelf: 'center',
+    backgroundColor: colors.surface,
+    justifyContent: 'center',
+    position: 'absolute',
+    zIndex: 1
+  }
+});
+
+ImagesCarousel.propTypes = {
+  aspectRatio: PropTypes.object,
+  autoplay: PropTypes.bool,
+  autoplayInterval: PropTypes.number,
+  data: PropTypes.array.isRequired,
+  isDisturber: PropTypes.bool,
+  navigation: PropTypes.object,
+  refreshTimeKey: PropTypes.string
+};
